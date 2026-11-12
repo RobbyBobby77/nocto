@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Nocto
+GenericName=File Manager
+Comment=Browse and manage files — native to niri and Noctalia
+Exec=@LAUNCHER@ %U
+Icon=io.github.nocto.Files
+Terminal=false
+StartupNotify=true
+Categories=GTK;System;FileTools;FileManager;Core;
+MimeType=inode/directory;application/x-gnome-saved-search;
+Keywords=folder;files;manager;explorer;browse;disk;filesystem;nautilus;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=@LAUNCHER@
