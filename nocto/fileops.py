@@ -45,8 +45,7 @@ class Operation(GObject.Object):
         self.result_files = []  # files created, used to select them afterwards
         self.total = 0
         self.done = 0
-        self.items_total = 0
-        self.items_done = 0
+        self.counting = False  # True: total/done are item counts, not bytes
         self.started = time.monotonic()
         self._apply_all = {}
         self._last_push = 0.0
@@ -73,7 +72,11 @@ class Operation(GObject.Object):
     def _push(self):
         self._pending_push = False
         detail = getattr(self, "_detail", "")
-        if self.total > 0:
+        if self.total > 0 and self.counting:
+            self.fraction = min(1.0, self.done / self.total)
+            extra = f"{min(self.done + 1, self.total)} of {self.total}"
+            self.detail = f"{detail}\n{extra}" if detail else extra
+        elif self.total > 0:
             self.fraction = min(1.0, self.done / self.total)
             elapsed = time.monotonic() - self.started
             rate = self.done / elapsed if elapsed > 0.5 else 0
@@ -242,6 +245,14 @@ class OperationManager(GObject.Object):
         self.emit("undo-changed")
         return new_file
 
+    def batch_rename(self, pairs):
+        """pairs: list of (file, new_name). Runs threaded; returns the Operation."""
+        pairs = [(f, name) for f, name in pairs if f.get_basename() != name]
+        if not pairs:
+            return None
+        op = Operation(self, _plural(len(pairs), "Renaming 1 item", "Renaming {n} items"))
+        return self._run(op, self._batch_rename, pairs, True)
+
     def record_created(self, files, label):
         self.undo_stack.append({"kind": "create", "label": label, "files": list(files)})
         self.emit("undo-changed")
@@ -270,6 +281,9 @@ class OperationManager(GObject.Object):
                 entry["file"].set_display_name(entry["name"], None)
             except GLib.Error as err:
                 self._simple_error("Could not undo rename", err.message)
+        elif kind == "batch-rename":
+            op = Operation(self, "Undoing rename")
+            self._run(op, self._batch_rename, entry["pairs"], False)
         elif kind == "move":
             op = Operation(self, "Undoing move")
             self._run(op, self._undo_move, entry["pairs"])
@@ -575,6 +589,7 @@ class OperationManager(GObject.Object):
     def _trash(self, op, files, record_undo=True):
         paths = []
         total = len(files)
+        op.counting = True
         for i, f in enumerate(files):
             op.check()
             op.total = total
@@ -606,6 +621,7 @@ class OperationManager(GObject.Object):
             op.undo = {"kind": "trash", "label": "Trash", "paths": paths}
 
     def _delete(self, op, files):
+        op.counting = True
         for i, f in enumerate(files):
             op.check()
             op.total = len(files)
@@ -667,6 +683,7 @@ class OperationManager(GObject.Object):
         children = list(trash.enumerate_children("standard::name", Gio.FileQueryInfoFlags.NONE,
                                                  op.cancellable))
         op.total = len(children)
+        op.counting = True
         for i, info in enumerate(children):
             op.check()
             op.done = i
@@ -685,6 +702,58 @@ class OperationManager(GObject.Object):
             op.check()
             self._move_one(op, current, original)
         op.summary = "Move undone"
+
+    def _batch_rename(self, op, pairs, record_undo):
+        """Rename many files. If any new name is currently used by another file in
+        the batch (a swap or a chain like a→b, b→c), go through temporary names so
+        nothing is overwritten on the way."""
+        op.counting = True
+        op.total = len(pairs)
+        in_use = {(f.get_parent().get_uri() if f.get_parent() else "", f.get_basename())
+                  for f, _ in pairs}
+        two_phase = any(((f.get_parent().get_uri() if f.get_parent() else ""), name) in in_use
+                        for f, name in pairs)
+        staged = []  # (current_file, original_name, new_name)
+        if two_phase:
+            try:
+                for i, (f, name) in enumerate(pairs):
+                    op.check()
+                    original = f.get_basename()
+                    tmp = f.set_display_name(f".nocto-rename-{os.getpid()}-{i}", None)
+                    staged.append((tmp, original, name))
+            except (Cancelled, GLib.Error) as exc:
+                for tmp, original, _name in staged:  # put everything back
+                    try:
+                        tmp.set_display_name(original, None)
+                    except GLib.Error as err:
+                        op.error(tmp, err)
+                if isinstance(exc, Cancelled):
+                    raise
+                op.error(f, exc)
+                return
+        else:
+            staged = [(f, f.get_basename(), name) for f, name in pairs]
+
+        done = []  # (renamed_file, original_name)
+        for i, (f, original, name) in enumerate(staged):
+            if not two_phase:
+                op.check()  # mid-way cancel is only safe when no temp names exist
+            op.done = i
+            op.progress(f"“{original}” → “{name}”")
+            try:
+                renamed = f.set_display_name(name, None)
+                done.append((renamed, original))
+                op.result_files.append(renamed)
+            except GLib.Error as err:
+                op.error(f.get_parent().get_child(original) if f.get_parent() else f, err)
+                if two_phase:
+                    try:
+                        f.set_display_name(original, None)
+                    except GLib.Error as err2:
+                        op.error(f, err2)
+        op.summary = _plural(len(done), "Renamed 1 item", "Renamed {n} items")
+        if record_undo and done:
+            op.undo = {"kind": "batch-rename", "label": "Rename", "pairs": done}
 
     def _run_process(self, op, argv, cwd=None):
         op.check()
@@ -727,6 +796,7 @@ class OperationManager(GObject.Object):
             op.error(None, "bsdtar (libarchive) is required to extract archives")
             return
         created = []
+        op.counting = True
         for i, archive in enumerate(archives):
             op.check()
             op.total = len(archives)

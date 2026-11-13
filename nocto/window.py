@@ -317,7 +317,8 @@ class Window(Adw.ApplicationWindow):
                 ("New Window", "<Control>n"), ("Toggle Sidebar", "F9"),
             ]),
             ("Files", [
-                ("Open", "Return"), ("Open in New Tab", "<Control>Return"),
+                ("Open", "Return"), ("Quick Preview", "space"),
+                ("Open in New Tab", "<Control>Return"),
                 ("Rename", "F2"), ("Move to Trash", "Delete"), ("Delete Permanently", "<Shift>Delete"),
                 ("Copy", "<Control>c"), ("Cut", "<Control>x"), ("Paste", "<Control>v"),
                 ("Duplicate", "<Control>m"), ("Select All", "<Control>a"),

@@ -11,6 +11,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 from nocto import dialogs
 from nocto.folder_icons import is_plain_dir
 from nocto.model import FileItem
+from nocto.preview import PreviewDialog
 from nocto.util import (ATTRS, HOME, display_name_for, format_mtime, is_archive,
                         is_trash, location_icon_name, terminal_command, unique_child)
 
@@ -272,7 +273,8 @@ class FolderView(Gtk.Box):
         self.search_query = ""
         self._cancellable = None
         self._monitor = None
-        self._pending_select = set()
+        self._pending_uris = set()
+        self._pending_matched = False
         self._pending_changes = {}
         self._changes_id = 0
         self._search_cancel = None
@@ -419,7 +421,7 @@ class FolderView(Gtk.Box):
     def _build_actions(self):
         self.actions = Gio.SimpleActionGroup()
         defs = {
-            "open": self.act_open, "open-with": self.act_open_with,
+            "open": self.act_open, "open-with": self.act_open_with, "preview": self.act_preview,
             "open-tab": self.act_open_tab, "open-window": self.act_open_window,
             "open-item-location": self.act_open_item_location,
             "cut": self.act_cut, "copy": self.act_copy, "paste": self.act_paste,
@@ -465,6 +467,23 @@ class FolderView(Gtk.Box):
                                                     Gtk.NamedAction.new(action)))
         self.add_controller(shortcuts)
 
+        # Space = quick preview. Capture phase, because the grid/list would
+        # otherwise use a plain Space to (re)select the focused item.
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_capture)
+        self.add_controller(keys)
+
+    def _on_key_capture(self, _ctrl, keyval, _code, state):
+        mods = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK |
+                Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        if keyval in (Gdk.KEY_space, Gdk.KEY_KP_Space) and not state & mods \
+                and not self.menu_popover.get_visible() \
+                and self.selection.get_selection().get_size() > 0:
+            self.act_preview()
+            return True
+        return False
+
     def _update_actions(self):
         items = self.selected_items()
         n = len(items)
@@ -472,10 +491,11 @@ class FolderView(Gtk.Box):
         writable = self._location_writable
         en = {
             "open": n > 0, "open-with": n > 0 and not any(i.is_dir for i in items),
+            "preview": n > 0,
             "open-tab": n > 0 and all(i.is_dir for i in items),
             "open-window": n > 0 and all(i.is_dir for i in items),
             "cut": n > 0 and not in_trash and writable, "copy": n > 0,
-            "rename": n == 1 and not in_trash and writable,
+            "rename": n >= 1 and not in_trash and writable,
             "trash": n > 0 and not in_trash and writable,
             "delete": n > 0, "restore": n > 0 and in_trash,
             "paste": writable and not in_trash,
@@ -876,24 +896,43 @@ class FolderView(Gtk.Box):
         self._update_status()
         self._update_actions()
 
+    @property
+    def _pending_select(self):
+        """URIs to select once they show up (after a load, paste, rename, …)."""
+        return self._pending_uris
+
+    @_pending_select.setter
+    def _pending_select(self, uris):
+        self._pending_uris = set(uris)
+        self._pending_matched = False  # a new batch: the first match replaces the selection
+
     def _apply_pending_select(self):
-        if not self._pending_select:
+        if not self._pending_uris:
             return
         positions = []
         for pos in range(self.sort_model.get_n_items()):
             item = self.sort_model.get_item(pos)
-            if item.uri in self._pending_select or (
-                    item.target is not None and item.target.get_uri() in self._pending_select):
+            if item.uri in self._pending_uris or (
+                    item.target is not None and item.target.get_uri() in self._pending_uris):
                 positions.append(pos)
         if not positions:
             return
+        # Files of one batch arrive from the monitor one at a time: the first
+        # arrival replaces the old selection, later ones are added to it.
+        replace = self.loading or not self._pending_matched
         if not self.loading:
-            found = {self.sort_model.get_item(p).uri for p in positions}
-            self._pending_select -= found
-        self.selection.unselect_all()
+            for pos in positions:
+                item = self.sort_model.get_item(pos)
+                self._pending_uris.discard(item.uri)
+                if item.target is not None:
+                    self._pending_uris.discard(item.target.get_uri())
+            self._pending_matched = True
+        if replace:
+            self.selection.unselect_all()
         for pos in positions:
             self.selection.select_item(pos, False)
-        GLib.idle_add(self._scroll_to, positions[0])
+        if replace:
+            GLib.idle_add(self._scroll_to, positions[0])
 
     def _scroll_to(self, pos):
         if pos < self.sort_model.get_n_items():
@@ -903,6 +942,9 @@ class FolderView(Gtk.Box):
             else:
                 self.columns.scroll_to(pos, None, flags, None)
         return GLib.SOURCE_REMOVE
+
+    def scroll_to_position(self, pos):
+        self._scroll_to(pos)
 
     def select_files(self, files):
         self._pending_select = {f.get_uri() for f in files}
@@ -1107,7 +1149,8 @@ class FolderView(Gtk.Box):
             open_sec = _section(
                 _menu_item("Open", "view.open", "Return"),
                 _menu_item("Open in New Tab", "view.open-tab", "<Control>Return"),
-                _menu_item("Open in New Window", "view.open-window", "<Control><Shift>Return"))
+                _menu_item("Open in New Window", "view.open-window", "<Control><Shift>Return"),
+                _menu_item("Preview", "view.preview", "space"))
         else:
             label = "Open"
             if len(items) == 1:
@@ -1115,7 +1158,8 @@ class FolderView(Gtk.Box):
                 if app_info is not None:
                     label = f"Open With {app_info.get_display_name()}"
             open_sec = _section(_menu_item(label, "view.open", "Return"),
-                                _menu_item("Open With…", "view.open-with"))
+                                _menu_item("Open With…", "view.open-with"),
+                                _menu_item("Preview", "view.preview", "space"))
         if self.search_query or self.location.get_uri_scheme() == "recent":
             open_sec.append_item(_menu_item("Open Item Location", "view.open-item-location"))
         menu.append_section(None, open_sec)
@@ -1126,7 +1170,8 @@ class FolderView(Gtk.Box):
                         _menu_item("Duplicate", "view.duplicate", "<Control>m"))
         menu.append_section(None, edit)
         menu.append_section(None, _section(
-            _menu_item("Rename…", "view.rename", "F2"),
+            _menu_item("Rename…" if len(items) == 1 else f"Rename {len(items)} Items…",
+                       "view.rename", "F2"),
             _menu_item("Move to Trash", "view.trash", "Delete"),
             _menu_item("Delete Permanently…", "view.delete", "<Shift>Delete")))
         extra = Gio.Menu()
@@ -1229,6 +1274,11 @@ class FolderView(Gtk.Box):
     def act_open(self):
         self.open_items(self.selected_items())
 
+    def act_preview(self):
+        selected = self.selection.get_selection()
+        if selected.get_size() > 0:
+            PreviewDialog(self.app, self, selected.get_nth(0)).present(self.get_root())
+
     def act_open_tab(self):
         self.open_items([i for i in self.selected_items() if i.is_dir], mode="tab")
 
@@ -1279,7 +1329,15 @@ class FolderView(Gtk.Box):
     # ------------------------------------------------------------ file actions
     def act_rename(self):
         items = self.selected_items()
-        if len(items) != 1:
+        if not items:
+            return
+        if len(items) > 1:
+            def apply(pairs):
+                op = self.app.ops.batch_rename(pairs)
+                if op is not None:
+                    op.select_view = weakref.ref(self)
+
+            dialogs.BatchRenameDialog(items, apply).present(self.get_root())
             return
         item = items[0]
 

@@ -1,8 +1,10 @@
 """Dialogs: naming, confirmation, compress, open-with and properties."""
 
+import datetime
+import grp
 import os
 import pwd
-import grp
+import re
 import threading
 
 from gi.repository import Adw, Gio, GLib, Gtk
@@ -465,3 +467,261 @@ class PropertiesDialog(Adw.Dialog):
             text += " …"
         self.size_row.set_subtitle(text)
         return GLib.SOURCE_REMOVE
+
+
+# ---------------------------------------------------------------- batch rename
+
+TOKEN_BUTTONS = [("Original name", "[name]"), ("1, 2, 3", "[n]"), ("01, 02", "[nn]"),
+                 ("001, 002", "[nnn]"), ("Date modified", "[date]")]
+PREVIEW_ROWS = 300
+
+
+class BatchRenameDialog(Adw.Dialog):
+    """Rename several files at once, by template or by find-and-replace."""
+
+    def __init__(self, items, on_apply):
+        super().__init__(title=f"Rename {len(items)} Items", content_width=600, content_height=680)
+        self.items = items
+        self.on_apply = on_apply
+        self._names = [i.name for i in items]
+        self._check_id = 0
+        self.add_css_class("nocto-batch-rename")
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.close())
+        header.pack_start(cancel)
+        self.apply_button = Gtk.Button(label="Rename")
+        self.apply_button.add_css_class("suggested-action")
+        self.apply_button.connect("clicked", lambda *_: self._apply())
+        header.pack_end(self.apply_button)
+        toolbar.add_top_bar(header)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=6,
+                       margin_bottom=12, margin_start=12, margin_end=12)
+        toolbar.set_content(body)
+        self.set_child(toolbar)
+
+        group = Adw.PreferencesGroup()
+        self.mode = Adw.ComboRow(title="Method",
+                                 model=Gtk.StringList.new(["Name template", "Find and replace"]))
+        group.add(self.mode)
+        self.template = Adw.EntryRow(title="New name", text="[name]")
+        group.add(self.template)
+        self.start = Adw.SpinRow.new_with_range(0, 999999, 1)
+        self.start.set_title("Start numbering at")
+        self.start.set_value(1)
+        group.add(self.start)
+        self.find = Adw.EntryRow(title="Find")
+        group.add(self.find)
+        self.replace = Adw.EntryRow(title="Replace with")
+        group.add(self.replace)
+        self.match_case = Adw.SwitchRow(title="Match case", active=True)
+        group.add(self.match_case)
+        body.append(group)
+
+        self.tokens = Gtk.Box(spacing=6, halign=Gtk.Align.START)
+        for label, token in TOKEN_BUTTONS:
+            button = Gtk.Button(label=label, tooltip_text=f"Insert {token}", focus_on_click=False)
+            button.add_css_class("pill-token")
+            button.connect("clicked", lambda _b, t=token: self._insert_token(t))
+            self.tokens.append(button)
+        token_scroll = Gtk.ScrolledWindow(child=self.tokens, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                          hscrollbar_policy=Gtk.PolicyType.EXTERNAL)
+        self.token_scroll = token_scroll
+        body.append(token_scroll)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.listbox.add_css_class("boxed-list")
+        self.listbox.set_valign(Gtk.Align.START)
+        self._rows = []
+        for item in items[:PREVIEW_ROWS]:
+            # Two equal halves so the arrows line up down the list.
+            row = Gtk.Box(spacing=10, homogeneous=True, margin_top=8, margin_bottom=8,
+                          margin_start=12, margin_end=12)
+            old = Gtk.Label(label=item.name, xalign=0, ellipsize=2, width_chars=8)
+            old.add_css_class("dim-label")
+            right = Gtk.Box(spacing=10)
+            arrow = Gtk.Image(icon_name="go-next-symbolic")
+            arrow.add_css_class("dim-label")
+            new = Gtk.Label(xalign=0, ellipsize=2, hexpand=True, width_chars=8)
+            right.append(arrow)
+            right.append(new)
+            row.append(old)
+            row.append(right)
+            self.listbox.append(row)
+            self._rows.append(new)
+        if len(items) > PREVIEW_ROWS:
+            more = Gtk.Label(label=f"… and {len(items) - PREVIEW_ROWS} more", margin_top=8,
+                             margin_bottom=8)
+            more.add_css_class("dim-label")
+            self.listbox.append(more)
+        body.append(Gtk.ScrolledWindow(child=self.listbox, vexpand=True,
+                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
+
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        self.status.add_css_class("caption")
+        body.append(self.status)
+
+        self.mode.connect("notify::selected", lambda *_: self._on_mode())
+        for widget in (self.template, self.find, self.replace):
+            widget.connect("changed", lambda *_: self._refresh())
+            widget.connect("entry-activated", lambda *_: self._apply())
+        self.start.connect("notify::value", lambda *_: self._refresh())
+        self.match_case.connect("notify::active", lambda *_: self._refresh())
+        self._on_mode()
+        GLib.timeout_add(80, self._focus_first)
+
+    def _focus_first(self):
+        entry = self.template if self.mode.get_selected() == 0 else self.find
+        entry.grab_focus()
+        if entry is self.template:
+            entry.set_position(-1)
+        return GLib.SOURCE_REMOVE
+
+    def _on_mode(self):
+        template = self.mode.get_selected() == 0
+        self.template.set_visible(template)
+        self.start.set_visible(template)
+        self.token_scroll.set_visible(template)
+        self.find.set_visible(not template)
+        self.replace.set_visible(not template)
+        self.match_case.set_visible(not template)
+        self._refresh()
+
+    def _insert_token(self, token):
+        entry = self.template
+        pos = entry.get_position()
+        text = entry.get_text()
+        entry.set_text(text[:pos] + token + text[pos:])
+        entry.grab_focus()
+        entry.set_position(pos + len(token))
+
+    # ---------------------------------------------------------- name computation
+    def _compute(self):
+        names = []
+        if self.mode.get_selected() == 0:
+            template = self.template.get_text()
+            start = int(self.start.get_value())
+            for index, item in enumerate(self.items):
+                stem, ext = (item.name, "") if item.is_dir else split_ext(item.name)
+
+                def token(match, stem=stem, index=index, item=item):
+                    name = match.group(1).lower()
+                    if name == "name":
+                        return stem
+                    if set(name) == {"n"}:
+                        return str(start + index).zfill(len(name))
+                    if name == "date":
+                        return (datetime.datetime.fromtimestamp(item.mtime).strftime("%Y-%m-%d")
+                                if item.mtime else "")
+                    return match.group(0)
+
+                names.append(re.sub(r"\[([A-Za-z]+)\]", token, template) + ext)
+        else:
+            find, replace = self.find.get_text(), self.replace.get_text()
+            for item in self.items:
+                if not find:
+                    names.append(item.name)
+                elif self.match_case.get_active():
+                    names.append(item.name.replace(find, replace))
+                else:
+                    names.append(re.sub(re.escape(find), lambda _m: replace, item.name,
+                                        flags=re.IGNORECASE))
+        return names
+
+    def _refresh(self):
+        names = self._compute()
+        self._names = names
+        parents = [(i.file.get_parent().get_uri() if i.file.get_parent() else "") for i in self.items]
+        targets = {}
+        for index, name in enumerate(names):
+            targets.setdefault((parents[index], name), []).append(index)
+        sources = {(parents[i], item.name) for i, item in enumerate(self.items)}
+
+        bad = {}
+        for index, (item, name) in enumerate(zip(self.items, names)):
+            stem = name if item.is_dir else split_ext(name)[0]
+            if not name.strip() or not stem.strip() or name in (".", ".."):
+                bad[index] = "empty name"
+            elif "/" in name:
+                bad[index] = "names can’t contain “/”"
+            elif len(name.encode()) > 255:
+                bad[index] = "name too long"
+            elif len(targets[(parents[index], name)]) > 1:
+                bad[index] = "duplicate"
+        changed = [i for i, (item, name) in enumerate(zip(self.items, names)) if item.name != name]
+        self._bad, self._changed = bad, changed
+        self._taken = set()
+        self._update_rows()
+
+        # Check for collisions with files outside the selection (debounced: it stats files).
+        if self._check_id:
+            GLib.source_remove(self._check_id)
+            self._check_id = 0
+        if changed and not bad:
+            self._check_id = GLib.timeout_add(150, self._check_existing, sources, parents)
+
+    def _check_existing(self, sources, parents):
+        self._check_id = 0
+        taken = set()
+        for index in self._changed:
+            name = self._names[index]
+            if (parents[index], name) in sources:
+                continue  # that name is being freed by this same rename
+            parent = self.items[index].file.get_parent()
+            if parent is not None and parent.get_child(name).query_exists(None):
+                taken.add(index)
+        self._taken = taken
+        self._update_rows()
+        return GLib.SOURCE_REMOVE
+
+    def _update_rows(self):
+        bad, taken = self._bad, self._taken
+        for index, label in enumerate(self._rows):
+            label.set_text(self._names[index])
+            problem = index in bad or index in taken
+            if problem:
+                label.add_css_class("error")
+            else:
+                label.remove_css_class("error")
+            label.set_tooltip_text(bad.get(index) or ("already exists" if index in taken else None))
+        self.status.remove_css_class("error")
+        ok = False
+        if bad:
+            kinds = sorted(set(bad.values()))
+            if kinds == ["duplicate"]:
+                text = (f"{len(bad)} files would get the same name. "
+                        "Add a number like [n] or [nn] to tell them apart.")
+            else:
+                text = f"{len(bad)} names aren’t valid ({', '.join(kinds)})."
+            self.status.add_css_class("error")
+        elif taken:
+            text = (f"{len(taken)} name{'s' if len(taken) != 1 else ''} already "
+                    f"exist{'' if len(taken) != 1 else 's'} in the folder.")
+            self.status.add_css_class("error")
+        elif not self._changed:
+            text = "Nothing changes yet."
+        else:
+            n = len(self._changed)
+            text = f"{n} of {len(self.items)} item{'s' if len(self.items) != 1 else ''} will be renamed."
+            ok = True
+        self.status.set_text(text)
+        self.apply_button.set_sensitive(ok)
+
+    def _apply(self):
+        if not self.apply_button.get_sensitive():
+            return
+        if self._check_id:  # run the pending existence check now
+            GLib.source_remove(self._check_id)
+            self._check_id = 0
+            parents = [(i.file.get_parent().get_uri() if i.file.get_parent() else "")
+                       for i in self.items]
+            sources = {(parents[i], item.name) for i, item in enumerate(self.items)}
+            self._check_existing(sources, parents)
+            if not self.apply_button.get_sensitive():
+                return
+        pairs = [(self.items[i].file, self._names[i]) for i in self._changed]
+        self.close()
+        self.on_apply(pairs)

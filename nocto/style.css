@@ -355,3 +355,34 @@ popover.menu > contents {
 popover.menu modelbutton {
   border-radius: 8px;
 }
+
+/* ---------- Quick preview ---------- */
+
+.nocto-preview-image {
+  margin: 12px;
+}
+
+.nocto-preview-text {
+  background: transparent;
+  font-size: 0.95em;
+}
+
+.nocto-preview-page {
+  border-radius: 6px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+
+/* ---------- Batch rename ---------- */
+
+button.pill-token {
+  border-radius: 999px;
+  padding: 2px 12px;
+  min-height: 28px;
+  font-size: 0.9em;
+  background: var(--nocto-secondary-container);
+  color: var(--nocto-on-secondary-container);
+}
+
+button.pill-token:hover {
+  background: var(--nocto-selection-strong);
+}
