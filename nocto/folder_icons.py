@@ -1,7 +1,7 @@
-"""Folder icons drawn from the live Noctalia palette.
+"""Folder icons drawn from the live desktop palette.
 
 Folders are rendered from an SVG template filled with the current palette (or the
-libadwaita accent color without Noctalia). Special XDG folders get a small glyph.
+libadwaita accent color without a desktop palette). Special XDG folders get a small glyph.
 Textures are cached per (kind, pixel size) and the cache is dropped whenever the
 palette changes, so every view recolors live.
 """
