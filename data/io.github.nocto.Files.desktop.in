@@ -2,7 +2,7 @@
 Type=Application
 Name=Nocto
 GenericName=File Manager
-Comment=Browse and manage files — native to niri and Noctalia
+Comment=Browse and manage files
 Exec=@LAUNCHER@ %U
 Icon=io.github.nocto.Files
 Terminal=false

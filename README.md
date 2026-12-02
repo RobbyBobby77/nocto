@@ -2,36 +2,35 @@
 
 # Nocto
 
-A fast, keyboard-friendly file manager built to replace Nautilus on a **niri + Noctalia** desktop.
-GTK4/libadwaita, Wayland-native, and themed **live** from your Noctalia palette: change wallpaper
-or flip light/dark and every open Nocto window follows within a second.
+A keyboard-friendly GTK4/libadwaita file manager for **Omarchy** and **niri + Noctalia**.
+Nocto follows the active desktop palette live, including window colors, accents, and folder icons.
 
 ## Install
 
 ```sh
-./install.sh          # copy into ~/.local, wire up niri + Noctalia, make it the folder handler
-./install.sh --dev    # same, but symlink this checkout so edits apply on next launch
-./uninstall.sh        # undo everything and hand folders back to Nautilus
+git clone https://github.com/RobbyBobby77/nocto.git
+cd nocto
+./install.sh
 ```
 
-Requirements (already present on CachyOS niri-noctalia): `python-gobject`, `gtk4`, `libadwaita`,
+Requirements on Arch: Python 3.11+, `python-gobject`, `gtk4`, `libadwaita`,
 `gnome-desktop-4` (thumbnails), `gvfs` (trash, recent, network, MTP), `libarchive` (`bsdtar`).
 Optional: `poppler-glib` (PDF preview), `gst-plugins-good` (video/audio preview).
 
-What `install.sh` does:
+On Omarchy with Lua-based Hyprland configuration, the installer sets Nocto as the folder handler
+and adds overrides to `~/.config/hypr/bindings.lua` for `Super+Shift+F` (home) and
+`Super+Alt+Shift+F` (active terminal directory, with home as a fallback). Nocto also appears in
+the app launcher and handles “Show in Folder” requests over D-Bus. The installer keeps a backup of
+any bindings file it edits.
 
-| Integration | Where |
-| --- | --- |
-| App + launcher | `~/.local/share/nocto/`, `~/.local/bin/nocto` |
-| Desktop entry + icon (shows in the Noctalia launcher and dock) | `~/.local/share/applications/io.github.nocto.Files.desktop` |
-| Default handler for folders (`inode/directory`) | `xdg-mime` → `~/.config/mimeapps.list` |
-| `org.freedesktop.FileManager1` over D-Bus ("Show in folder" from browsers, Electron apps, …) | `~/.local/share/dbus-1/services/` |
-| Noctalia theme template (`[theme.templates.user.nocto]`) | appended to `~/.config/noctalia/config.toml` (backup: `.bak-nocto`) |
-| niri `Mod+E` → Nocto | your niri keybind file (backup: `.bak-nocto`, validated with `niri validate`) |
+On niri, the installer replaces the existing Nautilus shortcut and registers the Noctalia theme
+template when Noctalia is available.
 
-> **Keep the `nautilus` package installed.** On this system `xdg-desktop-portal-gnome` uses Nautilus
-> to draw the *Open/Save file* dialogs for apps. Nocto replaces Nautilus as your file manager, not
-> as the portal's file picker.
+Use `./install.sh --dev` to link this checkout for development, `--no-omarchy` to keep your
+Omarchy shortcuts as they are, or `--no-default` for an app-only install. Run `./uninstall.sh`
+from the checkout to remove Nocto and restore the previous folder association and shortcuts.
+
+Keep Nautilus installed if your desktop portal uses it for Open and Save dialogs.
 
 ## Features
 
@@ -62,7 +61,7 @@ What `install.sh` does:
 - Properties: sizes counted in the background, permissions editor, default-app picker
 - **Noctalia extras:** *Set as Wallpaper* on images (`noctalia msg wallpaper-set`), completion
   notifications through the Noctalia notification center, palette-driven styling throughout
-- Adaptive layout for narrow niri columns: the sidebar folds away below ~640px
+- Adaptive layout for narrow windows: the sidebar folds away below ~640px
 
 ## Keyboard
 
@@ -83,10 +82,10 @@ What `install.sh` does:
 
 ## How the theming works
 
-Noctalia renders `data/noctalia-palette.json` to `~/.config/nocto/palette.json` whenever its palette or
-mode changes. Nocto watches that file, maps the Material roles onto libadwaita's CSS variables
-(`--accent-bg-color`, `--window-bg-color`, …) plus its own `--nocto-*` roles, and forces dark/light to
-match. Without Noctalia, Nocto falls back to stock libadwaita and follows the system color scheme.
+On Omarchy, Nocto watches `~/.local/state/omarchy/current/theme/colors.toml` for changes, including
+when Omarchy swaps the entire theme directory. On Noctalia, Nocto watches the generated
+`~/.config/nocto/palette.json`. Without a desktop palette, Nocto uses libadwaita and follows the
+system color scheme.
 
 Settings live in `~/.config/nocto/settings.json` (e.g. set `"terminal": "kitty --directory {}"` to
 choose the terminal for *Open in Terminal*; otherwise `$TERMINAL`, then the first installed terminal).
@@ -102,7 +101,7 @@ nocto/sidebar.py       places, bookmarks, devices
 nocto/pathbar.py       breadcrumbs, location entry, search field
 nocto/dialogs.py       rename/new, batch rename, open-with, properties
 nocto/preview.py       spacebar quick preview
-nocto/theme.py         Noctalia palette → CSS
+nocto/theme.py         Omarchy and Noctalia palettes → CSS
 nocto/folder_icons.py  palette-tinted folder icons
 nocto/thumbnails.py    background thumbnail loading
 ```

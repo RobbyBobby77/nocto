@@ -1,14 +1,10 @@
-"""Noctalia palette bridge.
-
-Noctalia renders `data/noctalia-palette.json` (registered as a user template in
-~/.config/noctalia/config.toml) to $XDG_CONFIG_HOME/nocto/palette.json every time
-the palette or light/dark mode changes. We watch that file and restyle live.
-Without a palette we fall back to plain libadwaita, which still follows the
-portal color-scheme that Noctalia syncs.
-"""
+"""Apply live Omarchy or Noctalia colors to GTK and libadwaita."""
 
 import json
 import os
+from pathlib import Path
+import re
+import tomllib
 
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 
@@ -16,6 +12,7 @@ from nocto.settings import config_dir
 
 PALETTE_PATH = os.path.join(config_dir(), "palette.json")
 STYLE_PATH = os.path.join(os.path.dirname(__file__), "style.css")
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?")
 
 
 def _hex_to_rgb(value):
@@ -28,6 +25,47 @@ def _hex_to_rgb(value):
 def _rgba(value, alpha):
     r, g, b = _hex_to_rgb(value)
     return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def _ink(color):
+    channels = [value / 255 for value in _hex_to_rgb(color)]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+              for v in channels]
+    luminance = sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+    return "#000000" if luminance >= 0.179 else "#ffffff"
+
+
+def _omarchy_palette(theme_dir):
+    with (theme_dir / "colors.toml").open("rb") as fh:
+        colors = tomllib.load(fh)
+    mode = colors.get("mode")
+    colors = {key: value for key, value in colors.items()
+              if isinstance(value, str) and HEX_COLOR.fullmatch(value)}
+    background = colors["background"]
+    foreground = colors["foreground"]
+    accent = colors.get("accent", foreground)
+    raised = colors.get("lighter_background", background)
+    inset = colors.get("dark_background", background)
+    selection = colors.get("selection", raised)
+    red = colors.get("red", "#e06c75")
+    if mode not in ("light", "dark"):
+        light = (theme_dir / "light.mode").exists() or _ink(background) == "#000000"
+        mode = "light" if light else "dark"
+    return {
+        "mode": mode,
+        "primary": accent, "on_primary": _ink(accent),
+        "primary_container": selection, "on_primary_container": foreground,
+        "secondary": colors.get("cyan", accent),
+        "secondary_container": raised, "on_secondary_container": foreground,
+        "tertiary": colors.get("magenta", accent),
+        "surface": background, "on_surface": foreground,
+        "on_surface_variant": colors.get("light_foreground", foreground),
+        "surface_container_lowest": colors.get("darker_background", inset),
+        "surface_container_low": inset, "surface_container": raised,
+        "surface_container_high": raised, "surface_container_highest": raised,
+        "outline": colors.get("muted", foreground), "outline_variant": raised,
+        "error": red, "on_error": _ink(red),
+    }
 
 
 class ThemeManager(GObject.Object):
@@ -54,7 +92,43 @@ class ThemeManager(GObject.Object):
         self._dir_monitor = Gio.File.new_for_path(config_dir()).monitor_directory(
             Gio.FileMonitorFlags.WATCH_MOVES, None)
         self._dir_monitor.connect("changed", self._on_dir_changed)
+        self._omarchy_current = self._find_omarchy_theme()
+        self._omarchy_theme_monitor = None
+        if self._omarchy_current is not None:
+            self._omarchy_monitor = Gio.File.new_for_path(str(self._omarchy_current)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+            self._omarchy_monitor.connect("changed", self._on_omarchy_changed)
+            self._watch_omarchy_theme()
         self.reload()
+
+    @staticmethod
+    def _find_omarchy_theme():
+        desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
+        if not {"hyprland", "omarchy"}.intersection(desktops):
+            return None
+        state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        for root in (state_home, Path.home() / ".local/state", Path(config_dir()).parent):
+            current = root / "omarchy/current"
+            if current.is_dir():
+                return current
+        return None
+
+    def _watch_omarchy_theme(self):
+        if self._omarchy_theme_monitor is not None:
+            self._omarchy_theme_monitor.cancel()
+        self._omarchy_theme_monitor = None
+        try:
+            theme = Gio.File.new_for_path(str(self._omarchy_current / "theme"))
+            self._omarchy_theme_monitor = theme.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            self._omarchy_theme_monitor.connect("changed", self._on_changed)
+        except GLib.Error:
+            pass  # The parent monitor will reattach when Omarchy swaps the theme directory.
+
+    def _on_omarchy_changed(self, _mon, gfile, other, _event):
+        if any(f is not None and f.get_basename() in ("theme", "theme.generation")
+               for f in (gfile, other)):
+            self._watch_omarchy_theme()
+            self._queue_reload()
 
     def _on_changed(self, *_):
         self._queue_reload()
@@ -78,11 +152,14 @@ class ThemeManager(GObject.Object):
     def reload(self):
         style = Adw.StyleManager.get_default()
         try:
-            with open(PALETTE_PATH, encoding="utf-8") as fh:
-                palette = json.load(fh)
-            if not isinstance(palette.get("primary"), str):
+            if self._omarchy_current is not None:
+                palette = _omarchy_palette(self._omarchy_current / "theme")
+            else:
+                with open(PALETTE_PATH, encoding="utf-8") as fh:
+                    palette = json.load(fh)
+            if not isinstance(palette, dict) or not HEX_COLOR.fullmatch(palette.get("primary") or ""):
                 raise ValueError("palette has no primary color")
-        except (OSError, ValueError):
+        except (OSError, ValueError, KeyError, TypeError):
             self.palette = None
             self._palette_provider.load_from_string("")
             style.set_color_scheme(Adw.ColorScheme.DEFAULT)
@@ -98,7 +175,7 @@ class ThemeManager(GObject.Object):
     def build_css(p, dark):
         def c(name, fallback="#808080"):
             value = p.get(name)
-            return value if isinstance(value, str) and value.startswith("#") else fallback
+            return value if isinstance(value, str) and HEX_COLOR.fullmatch(value) else fallback
 
         shade = "rgba(0, 0, 0, 0.36)" if dark else "rgba(0, 0, 0, 0.07)"
         lines = [
@@ -145,7 +222,7 @@ class ThemeManager(GObject.Object):
             f"  --thumbnail-fg-color: {c('on_surface')};",
             f"  --shade-color: {shade};",
             f"  --border-color: {_rgba(c('outline'), 0.25)};",
-            # Noctalia roles used by style.css
+            # Palette roles used by style.css
             f"  --nocto-primary: {c('primary')};",
             f"  --nocto-on-primary: {c('on_primary')};",
             f"  --nocto-primary-container: {c('primary_container')};",

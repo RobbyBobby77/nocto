@@ -200,7 +200,7 @@ class NoctoApp(Adw.Application):
             application_name=APP_NAME,
             application_icon=APP_ID,
             version=VERSION,
-            comments="A fast, keyboard-friendly file manager for niri, themed live by Noctalia.",
+            comments="A keyboard-friendly file manager with live Omarchy and Noctalia themes.",
             license_type=Gtk.License.MIT_X11,
             developer_name="Nocto contributors",
         )
